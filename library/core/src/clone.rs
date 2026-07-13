@@ -36,6 +36,8 @@
 
 #![stable(feature = "rust1", since = "1.0.0")]
 
+#[cfg(kani)]
+use crate::kani;
 use crate::marker::{Destruct, PointeeSized};
 
 mod uninit;
@@ -544,8 +546,34 @@ unsafe impl CloneToUninit for str {
 #[unstable(feature = "clone_to_uninit", issue = "126799")]
 unsafe impl CloneToUninit for crate::ffi::CStr {
     #[cfg_attr(debug_assertions, track_caller)]
+    // Kani model limitation: `can_write` checks allocation bounds and alignment, but does not
+    // model Rust's alias-based write permissions or read-only storage. The non-overlap predicate
+    // below only excludes aliasing with `self`; callers must still ensure that `dest` is genuinely
+    // writable under Rust's aliasing rules.
+    #[cfg_attr(
+        kani,
+        crate::kani::modifies(crate::ptr::slice_from_raw_parts_mut(
+            dest,
+            crate::mem::size_of_val(self)
+        ))
+    )]
+    #[safety::requires({
+        let len = crate::mem::size_of_val(self);
+        crate::ub_checks::can_write(crate::ptr::slice_from_raw_parts_mut(dest, len))
+            && crate::ub_checks::maybe_is_nonoverlapping(
+                self.to_bytes_with_nul().as_ptr() as *const (),
+                dest as *const (),
+                1,
+                len,
+            )
+    })]
+    #[safety::ensures(|_| {
+        let source = self.to_bytes_with_nul();
+        let cloned = crate::ptr::slice_from_raw_parts(dest as *const u8, crate::mem::size_of_val(self));
+        crate::ub_checks::can_dereference(cloned) && unsafe { &*cloned == source }
+    })]
     unsafe fn clone_to_uninit(&self, dest: *mut u8) {
-        // SAFETY: For now, CStr is just a #[repr(trasnsparent)] [c_char] with some invariants.
+        // SAFETY: For now, CStr is just a #[repr(transparent)] [c_char] with some invariants.
         // And we can cast [c_char] to [u8] on all supported platforms (see: to_bytes_with_nul).
         // The pointer metadata properly preserves the length (so NUL is also copied).
         // See: `cstr_metadata_is_length_with_nul` in tests.

@@ -191,7 +191,7 @@ impl Default for &CStr {
 }
 
 #[unstable(feature = "ub_checks", issue = "none")]
-impl Invariant for &CStr {
+impl Invariant for CStr {
     /**
      * Safety invariant of a valid CStr:
      * 1. An empty CStr should have a null byte.
@@ -288,6 +288,10 @@ impl CStr {
     /// ```
     ///
     /// [valid]: core::ptr#safety
+    // Kani verification limitation: the current memory predicates can establish that `ptr`
+    // points to readable, NUL-terminated memory at the time of this call, but cannot express
+    // the temporal requirement that the memory remain immutable for the entire inferred
+    // lifetime `'a` of the returned `&CStr`. The caller must still uphold that requirement.
     #[inline] // inline is necessary for codegen to see strlen.
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -771,8 +775,16 @@ impl const AsRef<CStr> for CStr {
 #[inline]
 #[unstable(feature = "cstr_internals", issue = "none")]
 #[rustc_allow_const_fn_unstable(const_eval_select)]
-#[requires(is_null_terminated(ptr))]
-#[ensures(|&result| result < isize::MAX as usize && unsafe { *ptr.add(result) } == 0)]
+#[requires(!ptr.is_null() && is_null_terminated(ptr))]
+#[ensures(|&result| {
+    result < isize::MAX as usize && {
+        let bytes = crate::ptr::slice_from_raw_parts(ptr, result + 1);
+        crate::ub_checks::can_dereference(bytes) && unsafe {
+            let bytes = &*bytes;
+            bytes[result] == 0 && !bytes[..result].contains(&0)
+        }
+    }
+})]
 const unsafe fn strlen(ptr: *const c_char) -> usize {
     const_eval_select!(
         @capture { s: *const c_char = ptr } -> usize:
@@ -875,6 +887,8 @@ impl FusedIterator for Bytes<'_> {}
 #[unstable(feature = "kani", issue = "none")]
 mod verify {
     use super::*;
+    use crate::clone::CloneToUninit;
+    use crate::mem::MaybeUninit;
 
     // Helper function
     fn arbitrary_cstr(slice: &[u8]) -> &CStr {
@@ -1061,8 +1075,11 @@ mod verify {
     #[kani::unwind(33)]
     fn check_strlen_contract() {
         const MAX_SIZE: usize = 32;
-        let mut string: [u8; MAX_SIZE] = kani::any();
-        let ptr = string.as_ptr() as *const c_char;
+        let string: [u8; MAX_SIZE] = kani::any();
+        let offset: usize = kani::any();
+        kani::assume(offset < MAX_SIZE);
+        // Exercise pointers at every in-allocation offset, rather than only allocation bases.
+        let ptr = unsafe { string.as_ptr().add(offset) } as *const c_char;
 
         unsafe {
             super::strlen(ptr);
@@ -1075,7 +1092,10 @@ mod verify {
     fn check_from_ptr_contract() {
         const MAX_SIZE: usize = 32;
         let string: [u8; MAX_SIZE] = kani::any();
-        let ptr = string.as_ptr() as *const c_char;
+        let offset: usize = kani::any();
+        kani::assume(offset < MAX_SIZE);
+        // Exercise pointers at every in-allocation offset, rather than only allocation bases.
+        let ptr = unsafe { string.as_ptr().add(offset) } as *const c_char;
 
         unsafe {
             CStr::from_ptr(ptr);
@@ -1095,5 +1115,131 @@ mod verify {
         let expected_is_empty = bytes.len() == 0;
         assert_eq!(expected_is_empty, c_str.is_empty());
         assert!(c_str.is_safe());
+    }
+
+    // ops::Index<ops::RangeFrom<usize>> for CStr, for every in-bounds start.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn check_index_range_from() {
+        const MAX_SIZE: usize = 32;
+        let string: [u8; MAX_SIZE] = kani::any();
+        let slice = kani::slice::any_slice_of_array(&string);
+        let c_str = arbitrary_cstr(slice);
+        let bytes_with_nul = c_str.to_bytes_with_nul();
+
+        let start: usize = kani::any();
+        kani::assume(start < bytes_with_nul.len());
+
+        let result = &c_str[start..];
+        assert!(result.is_safe());
+        assert_eq!(result.to_bytes_with_nul(), &bytes_with_nul[start..]);
+    }
+
+    // No admissible out-of-bounds RangeFrom may return, and at least one path must panic.
+    #[kani::proof]
+    #[kani::should_panic]
+    #[kani::unwind(33)]
+    fn check_index_range_from_panics() {
+        const MAX_SIZE: usize = 32;
+        let string: [u8; MAX_SIZE] = kani::any();
+        let slice = kani::slice::any_slice_of_array(&string);
+        let c_str = arbitrary_cstr(slice);
+
+        let start: usize = kani::any();
+        kani::assume(start >= c_str.to_bytes_with_nul().len());
+
+        let _ = &c_str[start..];
+
+        // `should_panic` alone only establishes that some admissible path panics. Reaching this
+        // non-panicking safety check on any path is an unexpected failure, so verification only
+        // succeeds if every admissible out-of-bounds call above diverges before returning.
+        kani::safety_check(
+            false,
+            "out-of-bounds CStr indexing returned instead of panicking",
+        );
+    }
+
+    fn assert_cloned_cstr(c_str: &CStr, bytes_with_nul: &[u8], dest: *const u8) {
+        let cloned_ptr = crate::ptr::slice_from_raw_parts(dest, bytes_with_nul.len());
+        assert!(crate::ub_checks::can_dereference(cloned_ptr));
+        let cloned = unsafe { &*cloned_ptr };
+        assert_eq!(cloned, bytes_with_nul);
+
+        // Reattach `self`'s DST metadata exactly as CloneToUninit callers do, then verify that
+        // the resulting CStr pointer is dereferenceable and satisfies the safety invariant.
+        let cloned_cstr_ptr: *const CStr = dest.with_metadata_of(c_str);
+        assert!(crate::ub_checks::can_dereference(cloned_cstr_ptr));
+        let cloned_cstr = unsafe { &*cloned_cstr_ptr };
+        assert_eq!(cloned_cstr.to_bytes_with_nul(), bytes_with_nul);
+        assert!(cloned_cstr.is_safe());
+    }
+
+    fn clone_to_exact_allocation<const N: usize>(c_str: &CStr, bytes_with_nul: &[u8]) {
+        assert_eq!(bytes_with_nul.len(), N);
+        let initial: [u8; N] = kani::any();
+        let mut destination = initial.map(MaybeUninit::new);
+        let dest = destination.as_mut_ptr().cast::<u8>();
+
+        unsafe {
+            c_str.clone_to_uninit(dest);
+        }
+
+        assert_cloned_cstr(c_str, bytes_with_nul, dest);
+    }
+
+    // CloneToUninit contract, including destination offset, metadata, and exact contents.
+    #[kani::proof_for_contract(CStr::clone_to_uninit)]
+    #[kani::unwind(9)]
+    fn check_clone_to_uninit() {
+        const MAX_SIZE: usize = 8;
+        let string: [u8; MAX_SIZE] = kani::any();
+        let slice = kani::slice::any_slice_of_array(&string);
+        let c_str = arbitrary_cstr(slice);
+        let bytes_with_nul = c_str.to_bytes_with_nul();
+        let len = bytes_with_nul.len();
+
+        // The source and every initial destination byte are independent symbolic values.
+        // Exact equality after the call therefore proves that clone_to_uninit overwrites the
+        // complete result. It does not prove that the implementation avoids reading a byte
+        // before overwriting it: pinned Kani's experimental uninitialized-memory checks cannot
+        // currently instrument this core harness (see model-checking/kani#3300).
+        // Kani's contract checker requires one statically identifiable modifies object. Place
+        // `dest` at a suffix so it still exercises non-base offsets and has exactly `len` forward
+        // bytes; the separate harness below covers allocations whose total extent is exactly len.
+        let initial: [u8; MAX_SIZE] = kani::any();
+        let mut destination = initial.map(MaybeUninit::new);
+        let start = MAX_SIZE - len;
+        let dest = unsafe { destination.as_mut_ptr().add(start).cast::<u8>() };
+
+        unsafe {
+            c_str.clone_to_uninit(dest);
+        }
+
+        assert_cloned_cstr(c_str, bytes_with_nul, dest);
+    }
+
+    // CloneToUninit with no memory available before or after the permitted destination. As in
+    // the contract harness, its symbolic destination is initialized and does not prove the
+    // absence of reads before writes; that pinned-Kani limitation is documented above.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn check_clone_to_uninit_exact_allocation() {
+        const MAX_SIZE: usize = 8;
+        let string: [u8; MAX_SIZE] = kani::any();
+        let slice = kani::slice::any_slice_of_array(&string);
+        let c_str = arbitrary_cstr(slice);
+        let bytes_with_nul = c_str.to_bytes_with_nul();
+
+        match bytes_with_nul.len() {
+            1 => clone_to_exact_allocation::<1>(c_str, bytes_with_nul),
+            2 => clone_to_exact_allocation::<2>(c_str, bytes_with_nul),
+            3 => clone_to_exact_allocation::<3>(c_str, bytes_with_nul),
+            4 => clone_to_exact_allocation::<4>(c_str, bytes_with_nul),
+            5 => clone_to_exact_allocation::<5>(c_str, bytes_with_nul),
+            6 => clone_to_exact_allocation::<6>(c_str, bytes_with_nul),
+            7 => clone_to_exact_allocation::<7>(c_str, bytes_with_nul),
+            8 => clone_to_exact_allocation::<8>(c_str, bytes_with_nul),
+            _ => unreachable!(),
+        }
     }
 }
